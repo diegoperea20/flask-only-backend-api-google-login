@@ -3,10 +3,13 @@ from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
 from flask_sqlalchemy import SQLAlchemy
 from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity
+from flask_marshmallow import Marshmallow
+from marshmallow import fields
 from authlib.integrations.flask_client import OAuth
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from config import Config
+from sqlalchemy import func
 import os
 import secrets
 import time
@@ -23,6 +26,9 @@ CORS(app, origins=app.config['CORS_ORIGINS'], supports_credentials=True)
 
 # Configurar SQLAlchemy
 db = SQLAlchemy(app)
+
+# Inicializar Marshmallow
+ma = Marshmallow(app)
 
 # Inicializar JWT Manager
 jwt = JWTManager(app)
@@ -100,6 +106,54 @@ class User(db.Model):
         """Actualiza el timestamp del último login"""
         self.last_login = datetime.utcnow()
         db.session.commit()
+
+
+class Task(db.Model):
+    """Task Model"""
+    id = db.Column(db.Integer, primary_key=True)
+    user = db.Column(db.String(200), nullable=False)
+    title = db.Column(db.String(100), nullable=False)
+    description = db.Column(db.String(200), nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    def __init__(self, user, title, description=None):
+        self.user = user
+        self.title = title
+        self.description = description
+
+    def to_dict(self):
+        """Convierte la tarea a diccionario para JSON"""
+        return {
+            'id': self.id,
+            'user': self.user,
+            'title': self.title,
+            'description': self.description,
+            'created_at': self.created_at.isoformat() if self.created_at else None
+        }
+
+
+# ==================== SCHEMAS DE MARSHMALLOW ====================
+
+class UserSchema(ma.Schema):
+    id = fields.Integer()
+    username = fields.String()
+    created_at = fields.DateTime()
+
+
+user_schema = UserSchema()
+users_schema = UserSchema(many=True)
+
+
+class TaskSchema(ma.Schema):
+    id = fields.Integer()
+    user = fields.String()
+    title = fields.String()
+    description = fields.String(allow_none=True)
+    created_at = fields.DateTime(allow_none=True)
+
+
+task_schema = TaskSchema()
+tasks_schema = TaskSchema(many=True)
 
 
 # ==================== FUNCIONES AUXILIARES ====================
@@ -533,6 +587,359 @@ def exchange_google_code():
     except Exception as e:
         app.logger.error(f'Error al intercambiar código: {type(e).__name__}')
         return jsonify({'error': 'Error al procesar la autenticación'}), 500
+
+
+# ==================== RUTAS CRUD DE TASKS ====================
+
+@app.route('/api/tasks', methods=['POST'])
+@jwt_required()
+@limiter.limit("20 per minute")
+def create_task():
+    """Crea una nueva tarea
+    
+    Returns:
+        json: Datos de la tarea creada
+    """
+    try:
+        current_username = get_jwt_identity()
+        data = request.get_json()
+        
+        if not data:
+            return jsonify({'error': 'No se proporcionaron datos'}), 400
+        
+        user = data.get('user', '').strip()
+        title = data.get('title', '').strip()
+        description = data.get('description', '').strip()
+        
+        # Validaciones
+        if not user or not title:
+            return jsonify({'error': 'User y title son requeridos'}), 400
+        
+        # Verificar que el usuario autenticado coincida con el user de la tarea
+        if user != current_username:
+            return jsonify({'error': 'No autorizado para crear tareas de otro usuario'}), 403
+        
+        new_task = Task(user=user, title=title, description=description)
+        db.session.add(new_task)
+        db.session.commit()
+        
+        app.logger.info(f"Tarea creada: {title} para usuario: {user}")
+        
+        return task_schema.jsonify(new_task), 201
+        
+    except Exception as e:
+        db.session.rollback()
+        app.logger.error(f'Error al crear tarea: {type(e).__name__}')
+        return jsonify({'error': 'Error al crear tarea'}), 500
+
+
+@app.route('/api/tasks', methods=['GET'])
+@jwt_required()
+def get_tasks():
+    """Obtiene todas las tareas
+    
+    Returns:
+        json: Lista de todas las tareas
+    """
+    try:
+        all_tasks = Task.query.all()
+        result = tasks_schema.dump(all_tasks)
+        return jsonify(result), 200
+        
+    except Exception as e:
+        app.logger.error(f'Error al obtener tareas: {type(e).__name__}')
+        return jsonify({'error': 'Error al obtener tareas'}), 500
+
+
+@app.route('/api/tasks/user/<user>', methods=['GET'])
+@jwt_required()
+def get_tasks_by_user(user):
+    """Obtiene todas las tareas de un usuario específico
+    
+    Args:
+        user: Username del usuario
+        
+    Returns:
+        json: Lista de tareas del usuario
+    """
+    try:
+        current_username = get_jwt_identity()
+        
+        # Verificar que el usuario autenticado coincida
+        if user != current_username:
+            return jsonify({'error': 'No autorizado para ver tareas de otro usuario'}), 403
+        
+        tasks = Task.query.filter_by(user=user).all()
+        return tasks_schema.jsonify(tasks), 200
+        
+    except Exception as e:
+        app.logger.error(f'Error al obtener tareas del usuario: {type(e).__name__}')
+        return jsonify({'error': 'Error al obtener tareas del usuario'}), 500
+
+
+@app.route('/api/tasks/<int:id>', methods=['GET'])
+@jwt_required()
+def get_task_by_id(id):
+    """Obtiene una tarea específica por ID y usuario
+    
+    Args:
+        id: ID de la tarea
+        
+    Returns:
+        json: Datos de la tarea
+    """
+    try:
+        current_username = get_jwt_identity()
+        user = request.args.get('user', current_username)
+        
+        task = Task.query.filter_by(id=id, user=user).first()
+        
+        if not task:
+            return jsonify({'error': 'Tarea no encontrada'}), 404
+        
+        # Verificar autorización
+        if task.user != current_username:
+            return jsonify({'error': 'No autorizado para ver esta tarea'}), 403
+        
+        return task_schema.jsonify(task), 200
+        
+    except Exception as e:
+        app.logger.error(f'Error al obtener tarea: {type(e).__name__}')
+        return jsonify({'error': 'Error al obtener tarea'}), 500
+
+
+@app.route('/api/tasks/<int:id>', methods=['PUT'])
+@jwt_required()
+@limiter.limit("20 per minute")
+def update_task(id):
+    """Actualiza una tarea existente
+    
+    Args:
+        id: ID de la tarea
+        
+    Returns:
+        json: Datos de la tarea actualizada
+    """
+    try:
+        current_username = get_jwt_identity()
+        data = request.get_json()
+        
+        if not data:
+            return jsonify({'error': 'No se proporcionaron datos'}), 400
+        
+        task = Task.query.get(id)
+        
+        if not task:
+            return jsonify({'error': 'Tarea no encontrada'}), 404
+        
+        # Verificar autorización
+        if task.user != current_username:
+            return jsonify({'error': 'No autorizado para actualizar esta tarea'}), 403
+        
+        user = data.get('user', '').strip()
+        title = data.get('title', '').strip()
+        description = data.get('description', '').strip()
+        
+        if user:
+            task.user = user
+        if title:
+            task.title = title
+        if description is not None:
+            task.description = description
+        
+        db.session.commit()
+        
+        app.logger.info(f"Tarea actualizada: {id} para usuario: {current_username}")
+        
+        return task_schema.jsonify(task), 200
+        
+    except Exception as e:
+        db.session.rollback()
+        app.logger.error(f'Error al actualizar tarea: {type(e).__name__}')
+        return jsonify({'error': 'Error al actualizar tarea'}), 500
+
+
+@app.route('/api/tasks/<int:id>', methods=['DELETE'])
+@jwt_required()
+@limiter.limit("20 per minute")
+def delete_task(id):
+    """Elimina una tarea
+    
+    Args:
+        id: ID de la tarea
+        
+    Returns:
+        json: Datos de la tarea eliminada
+    """
+    try:
+        current_username = get_jwt_identity()
+        task = Task.query.get(id)
+        
+        if not task:
+            return jsonify({'error': 'Tarea no encontrada'}), 404
+        
+        # Verificar autorización
+        if task.user != current_username:
+            return jsonify({'error': 'No autorizado para eliminar esta tarea'}), 403
+        
+        db.session.delete(task)
+        db.session.commit()
+        
+        app.logger.info(f"Tarea eliminada: {id} para usuario: {current_username}")
+        
+        return task_schema.jsonify(task), 200
+        
+    except Exception as e:
+        db.session.rollback()
+        app.logger.error(f'Error al eliminar tarea: {type(e).__name__}')
+        return jsonify({'error': 'Error al eliminar tarea'}), 500
+
+
+@app.route('/api/tasks/user/<user>/deleteall', methods=['DELETE'])
+@jwt_required()
+@limiter.limit("5 per minute")
+def delete_all_tasks_by_user(user):
+    """Elimina todas las tareas de un usuario
+    
+    Args:
+        user: Username del usuario
+        
+    Returns:
+        json: Lista de tareas eliminadas
+    """
+    try:
+        current_username = get_jwt_identity()
+        
+        # Verificar autorización
+        if user != current_username:
+            return jsonify({'error': 'No autorizado para eliminar tareas de otro usuario'}), 403
+        
+        tasks = Task.query.filter_by(user=user).all()
+        
+        if not tasks:
+            return jsonify({'message': 'No hay tareas para eliminar', 'tasks': []}), 200
+        
+        for task in tasks:
+            db.session.delete(task)
+        
+        db.session.commit()
+        
+        app.logger.info(f"Todas las tareas eliminadas para usuario: {user}")
+        
+        return tasks_schema.jsonify(tasks), 200
+        
+    except Exception as e:
+        db.session.rollback()
+        app.logger.error(f'Error al eliminar todas las tareas: {type(e).__name__}')
+        return jsonify({'error': 'Error al eliminar todas las tareas'}), 500
+
+
+# ==================== RUTAS DE FILTROS ESPECIALES ====================
+
+@app.route('/api/tasks/countsames/<user>', methods=['GET'])
+@jwt_required()
+def get_same_count(user):
+    """Obtiene el conteo de usuarios que tienen los mismos títulos que el usuario especificado
+    
+    Args:
+        user: Username del usuario
+        
+    Returns:
+        json: Lista con conteo de títulos duplicados
+    """
+    try:
+        current_username = get_jwt_identity()
+        
+        # Verificar autorización
+        if user != current_username:
+            return jsonify({'error': 'No autorizado'}), 403
+        
+        # Obtener títulos únicos del usuario
+        user_titles_query = db.session.query(Task.title).filter_by(user=user).distinct()
+        user_titles = [row[0] for row in user_titles_query.all()]
+        
+        if not user_titles:
+            return jsonify({
+                'message': 'No tienes tareas creadas.',
+                'results': []
+            }), 200
+        
+        # Contar cuántos usuarios distintos tienen cada título del usuario
+        query = db.session.query(
+            func.count(func.distinct(Task.user)).label('Number of titles'),
+            Task.title
+        ).filter(
+            Task.title.in_(user_titles),
+            Task.user != user
+        ).group_by(Task.title).all()
+        
+        if not query:
+            return jsonify({
+                'message': 'Ningún título coincide con otros usuarios.',
+                'results': []
+            }), 200
+        
+        result = [{'Number of titles': count, 'title': title} for count, title in query]
+        
+        return jsonify({'results': result}), 200
+        
+    except Exception as e:
+        app.logger.error(f'Error al obtener conteo de títulos: {type(e).__name__}')
+        return jsonify({'error': 'Error al obtener conteo de títulos'}), 500
+
+
+@app.route('/api/tasks/countsame/<user>', methods=['GET'])
+@jwt_required()
+def get_same_title_email(user):
+    """Obtiene los emails de usuarios que tienen los mismos títulos que el usuario especificado
+    
+    Args:
+        user: Username del usuario
+        
+    Returns:
+        json: Lista con títulos y emails de usuarios que coinciden
+    """
+    try:
+        current_username = get_jwt_identity()
+        
+        # Verificar autorización
+        if user != current_username:
+            return jsonify({'error': 'No autorizado'}), 403
+        
+        # Obtener títulos del usuario
+        user_titles_subquery = db.session.query(Task.title).filter_by(user=user).subquery()
+        
+        # Obtener tareas de otros usuarios que tienen los mismos títulos
+        # y agrupar por título con los usernames (emails)
+        tasks_with_same_titles = db.session.query(
+            Task.title,
+            Task.user
+        ).filter(
+            Task.title.in_(user_titles_subquery),
+            Task.user != user
+        ).all()
+        
+        if not tasks_with_same_titles:
+            return jsonify({
+                'message': 'Ningún título coincide con otros usuarios.',
+                'results': []
+            }), 200
+        
+        # Agrupar por título y recopilar emails
+        title_to_emails = {}
+        for title, email in tasks_with_same_titles:
+            if title not in title_to_emails:
+                title_to_emails[title] = []
+            if email not in title_to_emails[title]:
+                title_to_emails[title].append(email)
+        
+        results = [{'title': title, 'emails': emails} for title, emails in title_to_emails.items()]
+        
+        return jsonify({'results': results}), 200
+        
+    except Exception as e:
+        app.logger.error(f'Error al obtener emails de títulos: {type(e).__name__}')
+        return jsonify({'error': 'Error al obtener emails de títulos'}), 500
 
 
 # ==================== RUTAS ADICIONALES ====================
